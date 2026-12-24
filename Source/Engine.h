@@ -158,7 +158,7 @@ private:
     }
 };
 
-struct VoiceParams { juce::ADSR::Parameters adsr { 0.005f, 0.1f, 1.0f, 0.3f }; };
+struct VoiceParams { juce::ADSR::Parameters adsr { 0.005f, 0.1f, 1.0f, 0.3f }; int copies = 1; float detune = 0.0f; };
 
 struct AnySound : juce::SynthesiserSound
 {
@@ -177,11 +177,22 @@ public:
         count = 0;
         if (instrument == nullptr) return;
         const int v = juce::jlimit (1, 127, juce::roundToInt (vel * 127.0f));
-        for (auto& r : instrument->regions) // até 4 camadas por nota
-            if (count < 4 && note >= r.lokey && note <= r.hikey && v >= r.lovel && v <= r.hivel)
+        const int copies = juce::jlimit (1, 5, params.copies); // Super Layer
+        const float norm = 1.0f / std::sqrt ((float) copies);
+        int found = 0;
+        for (auto& r : instrument->regions) // até 4 regiões por nota
+        {
+            if (found >= 4 || note < r.lokey || note > r.hikey || v < r.lovel || v > r.hivel) continue;
+            ++found;
+            for (int c = 0; c < copies; ++c)
+            {
+                // detune espalhado em torno da afinação original (em cents)
+                const double cents = copies > 1 ? params.detune * (2.0 * c / (copies - 1) - 1.0) : 0.0;
                 layers[count++] = { &r, 0.0,
-                    std::pow (2.0, (note + r.transpose - r.root + r.tune / 100.0) / 12.0) * r.rate / getSampleRate(),
-                    juce::Decibels::decibelsToGain (r.gainDb) };
+                    std::pow (2.0, (note + r.transpose - r.root + (r.tune + cents) / 100.0) / 12.0) * r.rate / getSampleRate(),
+                    juce::Decibels::decibelsToGain (r.gainDb) * norm };
+            }
+        }
         if (count == 0) { clearCurrentNote(); return; }
         level = vel * vel * 0.8f + 0.2f * vel;
         pitchWheelMoved (wheel);
@@ -229,7 +240,7 @@ private:
     struct Layer { const Region* region; double pos, step; float gain; };
     std::shared_ptr<Instrument>& instrument;
     VoiceParams& params;
-    Layer layers[4] {};
+    Layer layers[20] {};
     int count = 0;
     float level = 1.0f;
     double bend = 1.0;
