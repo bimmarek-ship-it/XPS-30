@@ -1,0 +1,5 @@
+<region> sample=amostras/36.wav lokey=0 hikey=41 pitch_keycenter=36 loop_mode=loop_continuous loop_start=22050 loop_end=66149 tune=11
+<region> sample=amostras/48.wav lokey=42 hikey=53 pitch_keycenter=48 loop_mode=loop_continuous loop_start=22050 loop_end=66149 tune=-2
+<region> sample=amostras/60.wav lokey=54 hikey=65 pitch_keycenter=60 loop_mode=loop_continuous loop_start=22050 loop_end=66149 tune=-2
+<region> sample=amostras/72.wav lokey=66 hikey=77 pitch_keycenter=72 loop_mode=loop_continuous loop_start=22050 loop_end=66149 tune=1
+<region> sample=amostras/84.wav lokey=78 hikey=127 pitch_keycenter=84 loop_mode=loop_continuous loop_start=22050 loop_end=66149 tune=-1

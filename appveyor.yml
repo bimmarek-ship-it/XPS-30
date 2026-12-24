@@ -1,0 +1,17 @@
+version: 0.1.{build}
+image: Visual Studio 2022
+platform: x64
+configuration: Release
+
+build_script:
+  - cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+  - cmake --build build --config Release --parallel
+
+after_build:
+  - 7z a XS30-Windows.zip .\build\XS30_artefacts\Release\VST3 .\build\XS30_artefacts\Release\Standalone .\Timbres .\LEIA-ME.md
+
+artifacts:
+  - path: XS30-Windows.zip
+    name: XS30-Windows
+
+test: off
