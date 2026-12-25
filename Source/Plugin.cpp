@@ -1044,9 +1044,9 @@ private:
     }
     void step (int delta)
     {
-        if (shown.isEmpty()) return;
-        const int row = list.getSelectedRow();
-        list.selectRow (row < 0 ? 0 : juce::jlimit (0, shown.size() - 1, row + delta));
+        const int from = list.getSelectedRow();
+        for (int row = from < 0 ? (delta > 0 ? 0 : shown.size() - 1) : from + delta; row >= 0 && row < shown.size(); row += delta)
+            if (! shown[row].isDirectory()) { list.selectRow (row); return; }
     }
     void pressPad (int i)
     {
@@ -1145,12 +1145,37 @@ private:
             if (! used) all.add (w);
         }
         all.sort();
-        message (all.isEmpty() ? "Escolha a pasta de timbres" : "Escolha um timbre na lista");
+        message (all.isEmpty() ? "Nenhum WAV ou SFZ nesta pasta" : juce::String (all.size()) + " timbres encontrados");
+        here = proc.folder;
         filterList();
+    }
+    // pasta que só guarda as amostras de um SFZ não precisa aparecer
+    bool sampleFolder (const juce::File& d) const
+    {
+        bool inside = false;
+        for (auto& f : all)
+            if (f.hasFileExtension ("sfz"))
+            {
+                if (f.isAChildOf (d)) return false;
+                if (f.getParentDirectory() != proc.folder && d.isAChildOf (f.getParentDirectory())) inside = true;
+            }
+        return inside;
     }
     void filterList()
     {
         shown.clear();
+        if (current == 0) // TODOS: navega pelas pastas
+        {
+            if (! here.isDirectory() || (here != proc.folder && ! here.isAChildOf (proc.folder))) here = proc.folder;
+            if (here != proc.folder) shown.add (here.getParentDirectory());
+            auto dirs = here.findChildFiles (juce::File::findDirectories, false);
+            dirs.sort();
+            for (auto& d : dirs)
+                if (! sampleFolder (d)) shown.add (d);
+            for (auto& f : all)
+                if (f.getParentDirectory() == here) shown.add (f);
+        }
+        else
         for (auto& f : all)
         {
             auto rel = f.getRelativePathFrom (proc.folder).replaceCharacter ('\\', '/');
@@ -1167,16 +1192,34 @@ private:
         if (sel) g.fillAll (cor::lcdTinta);
         g.setColour (sel ? cor::lcd : cor::lcdTinta);
         g.setFont (juce::FontOptions (15.0f, juce::Font::bold));
-        if (row < shown.size())
+        if (row >= shown.size()) return;
+        const auto f = shown[row];
+        if (f.isDirectory())
         {
-            g.drawText (juce::String (row + 1).paddedLeft ('0', 3), 8, 0, 40, h, juce::Justification::centredLeft);
-            g.drawText (shown[row].getFileNameWithoutExtension(), 52, 0, w - 60, h, juce::Justification::centredLeft);
+            const bool up = current == 0 && here.isAChildOf (f);
+            g.drawText (up ? "< VOLTAR" : "> " + f.getFileName(), 8, 0, w - 16, h, juce::Justification::centredLeft);
+            return;
         }
+        g.drawText (juce::String (row + 1).paddedLeft ('0', 3), 8, 0, 40, h, juce::Justification::centredLeft);
+        g.drawText (f.getFileNameWithoutExtension(), 52, 0, w - 60, h, juce::Justification::centredLeft);
     }
     void selectedRowsChanged (int row) override
     {
         if (row >= 0 && row < shown.size())
         {
+            if (shown[row].isDirectory()) // entra na pasta depois que o clique terminar
+            {
+                juce::Component::SafePointer<Editor> safe (this);
+                const auto target = shown[row];
+                juce::MessageManager::callAsync ([safe, target]
+                {
+                    if (safe == nullptr) return;
+                    safe->here = target;
+                    safe->filterList();
+                    safe->message ("Pasta: " + target.getFileName());
+                });
+                return;
+            }
             message (proc.loadTimbre (editing, shown[row]));
             refresh();
         }
@@ -1204,6 +1247,7 @@ private:
     juce::MidiKeyboardComponent keys;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Array<juce::File> all, shown;
+    juce::File here; // pasta aberta no visor
     int current = 0, editing = 0;
 };
 
