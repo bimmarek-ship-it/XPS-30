@@ -41,7 +41,7 @@ namespace sf2
             if (std::memcmp (id, "LIST", 4) == 0) { in.read (id, 4); continue; } // entra na lista
             if (std::memcmp (id, "smpl", 4) == 0) { d.smplPos = in.getPosition(); d.smplFrames = size / 2; }
             auto grab = [&] (const char* name, juce::MemoryBlock& block)
-            { if (std::memcmp (id, name, 4) == 0 && size < 64 * 1024 * 1024) in.readIntoMemoryBlock (block, (ssize_t) size); };
+            { if (std::memcmp (id, name, 4) == 0 && size < 64 * 1024 * 1024) in.readIntoMemoryBlock (block, (juce::pointer_sized_int) size); };
             grab ("phdr", d.phdr); grab ("pbag", d.pbag); grab ("pgen", d.pgen); grab ("inst", d.inst);
             grab ("ibag", d.ibag); grab ("igen", d.igen); grab ("shdr", d.shdr);
             if (! in.setPosition (next)) break;
