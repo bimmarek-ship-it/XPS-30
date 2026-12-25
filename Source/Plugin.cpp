@@ -5,13 +5,15 @@
 using APVTS = juce::AudioProcessorValueTreeState;
 struct Knob { const char* id; const char* name; float lo, hi, def, mid; };
 static const Knob knobs[] = {
-    { "volume", "Volume", -48, 6, -6, -12 }, { "upper", "Nivel Upper", 0, 1, 1, 0.5f },
-    { "lower", "Nivel Lower", 0, 1, 0.8f, 0.5f }, { "cutoff", "Cutoff", 80, 20000, 20000, 1500 },
+    { "volume", "Volume", -48, 6, -6, -12 }, { "upper", "Pista 1", 0, 1, 1, 0.5f },
+    { "lower", "Pista 2", 0, 1, 0.8f, 0.5f }, { "cutoff", "Cutoff", 80, 20000, 20000, 1500 },
     { "resonance", "Resonance", 0, 1, 0, 0.5f }, { "attack", "Attack", 0.001f, 5, 0.005f, 0.3f },
     { "decay", "Decay", 0.01f, 5, 0.1f, 0.5f }, { "sustain", "Sustain", 0, 1, 1, 0.5f },
     { "release", "Release", 0.01f, 8, 0.3f, 1 }, { "chorus", "Chorus", 0, 1, 0, 0.5f },
-    { "reverb", "Reverb", 0, 1, 0.2f, 0.5f } };
-constexpr int numKnobs = 11;
+    { "reverb", "Reverb", 0, 1, 0.2f, 0.5f }, { "level3", "Pista 3", 0, 1, 0.8f, 0.5f },
+    { "level4", "Pista 4", 0, 1, 0.8f, 0.5f } };
+constexpr int numKnobs = 13;
+constexpr int numTracks = 4;
 enum Mode { single = 0, split, dual, superLayer };
 
 static APVTS::ParameterLayout layout()
@@ -29,6 +31,14 @@ static APVTS::ParameterLayout layout()
            juce::StringArray { "Single", "Split", "Dual", "Super Layer" }, 0));
     l.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "touch", 1 }, "Key Touch",
            juce::StringArray { "Light", "Medium", "Heavy" }, 1));
+    l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "padlevel", 1 }, "Nivel dos pads",
+           juce::NormalisableRange<float> (0.0f, 1.0f), 0.8f));
+    l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "padloop", 1 }, "Loop dos pads", false));
+    l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "modulation", 1 }, "Modulation",
+           juce::NormalisableRange<float> (0.0f, 1.0f), 0.0f));
+    for (int i = 1; i <= numTracks; ++i)
+        l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "on" + juce::String (i), 1 },
+               "Pista " + juce::String (i) + " ligada", true));
     addInt ("splitpoint", "Ponto do split", 0, 127, 60);
     addInt ("layers", "Camadas", 2, 5, 3);
     addInt ("detune", "Detune", 0, 30, 10);
@@ -37,7 +47,7 @@ static APVTS::ParameterLayout layout()
     return l;
 }
 
-class XS30 : public juce::AudioProcessor
+class XS30 : public juce::AudioProcessor, private juce::AsyncUpdater
 {
 public:
     XS30() : AudioProcessor (BusesProperties().withOutput ("Saida", juce::AudioChannelSet::stereo(), true)),
@@ -48,7 +58,9 @@ public:
             for (int i = 0; i < 48; ++i) part.synth.addVoice (new SamplerVoice (part.instrument, part.params));
             part.synth.addSound (new AnySound());
         }
+        loadAssigns();
     }
+    ~XS30() override { cancelPendingUpdate(); }
     void prepareToPlay (double sr, int block) override
     {
         for (auto& part : parts) part.synth.setCurrentPlaybackSampleRate (sr);
@@ -72,19 +84,25 @@ public:
         const juce::ScopedLock sl (lock);
         const int n = buf.getNumSamples();
         keyboard.processNextMidiBuffer (midi, 0, n, true);
+        const int wheel = uiBend.exchange (-1);
+        if (wheel >= 0) midi.addEvent (juce::MidiMessage::pitchWheel (1, wheel), 0);
+        applyAssigns (midi);
         route (midi);
 
         const int mode = (int) value ("mode");
-        for (int i = 0; i < 2; ++i)
+        static const char* levels[] = { "upper", "lower", "level3", "level4" };
+        static const char* switches[] = { "on1", "on2", "on3", "on4" };
+        for (int i = 0; i < numTracks; ++i)
         {
             auto& part = parts[i];
             part.params.adsr = { value ("attack"), value ("decay"), value ("sustain"), value ("release") };
-            part.params.copies = mode == superLayer ? (int) value ("layers") : 1;
+            part.params.copies = mode == superLayer && i == 0 ? (int) value ("layers") : 1;
             part.params.detune = value ("detune");
+            part.params.mod = value ("modulation");
             temp.setSize (2, n, false, false, true);
             temp.clear();
             part.synth.renderNextBlock (temp, part.midi, 0, n);
-            const float gain = value (i == 0 ? "upper" : "lower");
+            const float gain = value (switches[i]) > 0.5f ? value (levels[i]) : 0.0f;
             for (int ch = 0; ch < 2; ++ch) buf.addFrom (ch, 0, temp, ch, 0, n, gain);
         }
 
@@ -100,6 +118,7 @@ public:
         rp.roomSize = 0.7f; rp.wetLevel = value ("reverb") * 0.35f; rp.dryLevel = 0.5f;
         reverb.setParameters (rp);
         reverb.processStereo (buf.getWritePointer (0), buf.getWritePointer (1), n);
+        renderPad (buf);
         buf.applyGain (juce::Decibels::decibelsToGain (value ("volume")));
     }
 
@@ -114,8 +133,99 @@ public:
         parts[index].file = f;
         return msg;
     }
+    void clearTrack (int i)
+    {
+        setInstrument (i, nullptr);
+        parts[i].file = juce::File();
+    }
     juce::String partName (int i) const
     { return parts[i].file == juce::File() ? juce::String ("(vazio)") : parts[i].file.getFileNameWithoutExtension(); }
+
+    // ----- pads de áudio: um arquivo por vez, como um audio player -----
+    bool loadPad (int i, const juce::File& f)
+    {
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (f));
+        if (reader == nullptr) return false;
+        const auto length = std::min<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 600));
+        if (length < 2) return false;
+        auto data = std::make_shared<juce::AudioBuffer<float>> (2, (int) length);
+        reader->read (data.get(), 0, (int) length, 0, true, true);
+        const juce::ScopedLock sl (lock);
+        if (playingPad == i) playingPad = -1;
+        std::swap (pads[i].data, data);
+        pads[i].rate = reader->sampleRate;
+        pads[i].file = f;
+        return true;
+    }
+    void clearPad (int i)
+    {
+        const juce::ScopedLock sl (lock);
+        if (playingPad == i) playingPad = -1;
+        pads[i] = {};
+    }
+    juce::File padFile (int i) const { return pads[i].file; }
+    void togglePad (int i)
+    {
+        const juce::ScopedLock sl (lock);
+        if (playingPad == i || pads[i].data == nullptr) { playingPad = -1; return; }
+        padPosition = 0.0;
+        playingPad = i;
+    }
+    void stopPads() { playingPad = -1; }
+    int currentPad() const { return playingPad.load(); }
+
+    // ----- Assign (MIDI learn). Codigo: 0-127 = CC, 1000+nota = tecla/pad -----
+    void learn (const juce::String& target)
+    {
+        const juce::ScopedLock sl (lock);
+        learning = target;
+    }
+    juce::String learningTarget() const { const juce::ScopedLock sl (lock); return learning; }
+    int assignedCode (const juce::String& target) const
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto& a : assigns) if (a.second == target) return a.first;
+        return -1;
+    }
+    void unassign (const juce::String& target) // vazio = limpa tudo
+    {
+        {
+            const juce::ScopedLock sl (lock);
+            for (auto i = assigns.begin(); i != assigns.end();)
+                if (target.isEmpty() || i->second == target) i = assigns.erase (i); else ++i;
+            learning.clear();
+        }
+        saveAssigns();
+    }
+    void performAction (const juce::String& target)
+    {
+        if (target.startsWith ("btn:pad") && target != "btn:padloop" && target != "btn:padstop")
+            togglePad (target.substring (7).getIntValue());
+        else if (target == "btn:padstop") stopPads();
+        else if (target == "btn:padloop") setParam ("padloop", value ("padloop") > 0.5f ? 0.0f : 1.0f);
+        else if (target.startsWith ("btn:clear")) clearTrack (target.getTrailingIntValue());
+        else if (target.startsWith ("btn:on"))
+        {
+            const auto id = "on" + juce::String (target.getTrailingIntValue() + 1);
+            setParam (id.toRawUTF8(), value (id.toRawUTF8()) > 0.5f ? 0.0f : 1.0f);
+        }
+        else if (target.startsWith ("btn:fav")) loadFavorite (target.substring (7).getIntValue());
+        else if (target.startsWith ("btn:mode"))
+        {
+            const int m = target.substring (8).getIntValue();
+            setParam ("mode", (float) ((int) value ("mode") == m ? 0 : m));
+        }
+        else if (uiAction != nullptr) uiAction (target);
+    }
+    void setParam (const char* id, float v)
+    {
+        auto* p = state.getParameter (id);
+        p->setValueNotifyingHost (p->convertTo0to1 (v));
+    }
+    std::function<void (const juce::String&)> uiAction; // ações que dependem da tela
+    void flushAssigns() { handleUpdateNowIfNeeded(); }
 
     // ----- favoritos -----
     juce::File favoritesFile() const
@@ -124,6 +234,25 @@ public:
     {
         auto xml = juce::parseXML (favoritesFile());
         return xml != nullptr && xml->getChildByName ("F" + juce::String (i)) != nullptr;
+    }
+    // texto de cada pad: os timbres das 4 pistas (vazio = pad livre)
+    juce::StringArray favoriteNames() const
+    {
+        juce::StringArray names;
+        auto xml = juce::parseXML (favoritesFile());
+        for (int i = 0; i < 10; ++i)
+        {
+            juce::StringArray tracks;
+            auto* slot = xml != nullptr ? xml->getChildByName ("F" + juce::String (i)) : nullptr;
+            if (slot != nullptr && slot->getFirstChildElement() != nullptr)
+                for (auto* key : { "timbre", "timbre2", "timbre3", "timbre4" })
+                {
+                    const auto path = slot->getFirstChildElement()->getStringAttribute (key);
+                    if (path.isNotEmpty()) tracks.add (juce::File (path).getFileNameWithoutExtension());
+                }
+            names.add (slot == nullptr ? juce::String() : (tracks.isEmpty() ? juce::String ("(sem timbre)") : tracks.joinIntoString (" + ")));
+        }
+        return names;
     }
     bool saveFavorite (int i)
     {
@@ -171,8 +300,133 @@ public:
     juce::File folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("XS30 Timbres");
     juce::File timbre;
     std::atomic<bool> learnSplit { false };
+    std::atomic<int> uiBend { -1 }; // alavanca de pitch da tela
 
 private:
+    struct Pad
+    {
+        std::shared_ptr<juce::AudioBuffer<float>> data;
+        double rate = 44100.0;
+        juce::File file;
+    };
+
+    void renderPad (juce::AudioBuffer<float>& buf)
+    {
+        const int index = playingPad.load();
+        if (index < 0 || pads[index].data == nullptr) return;
+        const auto& data = *pads[index].data;
+        const double step = pads[index].rate / getSampleRate();
+        const float gain = value ("padlevel");
+        const bool loop = value ("padloop") > 0.5f;
+        for (int n = 0; n < buf.getNumSamples(); ++n)
+        {
+            if (padPosition >= data.getNumSamples() - 1)
+            {
+                if (! loop) { playingPad = -1; return; }
+                padPosition = 0.0;
+            }
+            const int i = (int) padPosition;
+            const float a = (float) (padPosition - i);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* d = data.getReadPointer (ch);
+                buf.addSample (ch, n, (d[i] + a * (d[i + 1] - d[i])) * gain);
+            }
+            padPosition += step;
+        }
+    }
+
+    static bool isButton (const juce::String& t) { return t.startsWith ("btn:"); }
+
+    // Tira do MIDI o que está atribuído e agenda a ação para a thread da interface
+    void applyAssigns (juce::MidiBuffer& midi)
+    {
+        juce::MidiBuffer rest;
+        for (const auto meta : midi)
+        {
+            const auto m = meta.getMessage();
+            const bool cc = m.isController();
+            if (! cc && ! m.isNoteOnOrOff()) { rest.addEvent (m, meta.samplePosition); continue; }
+            const int code = cc ? m.getControllerNumber() : 1000 + m.getNoteNumber();
+            const bool reserved = cc && (code == 64 || code >= 120); // sustain e mensagens de modo
+            if (learning.isNotEmpty() && ! reserved && (cc || (m.isNoteOn() && isButton (learning))))
+            {
+                for (auto i = assigns.begin(); i != assigns.end();)
+                    if (i->second == learning) i = assigns.erase (i); else ++i;
+                assigns[code] = learning;
+                learning.clear();
+                if (cc) lastValue[code] = m.getControllerValue();
+                push ({}, 0.0f); // só grava
+                continue;
+            }
+            const auto found = assigns.find (code);
+            if (found != assigns.end())
+            {
+                const auto& target = found->second;
+                if (! cc) { if (m.isNoteOn()) push (target, 1.0f); continue; }
+                const int v = m.getControllerValue();
+                if (isButton (target)) { if (v >= 64 && lastValue[code] < 64) push (target, 1.0f); }
+                else push (target, v / 127.0f);
+                lastValue[code] = v;
+                continue;
+            }
+            if (cc && code == 1) { push ("modulation", m.getControllerValue() / 127.0f); continue; }
+            rest.addEvent (m, meta.samplePosition);
+        }
+        midi.swapWith (rest);
+    }
+    void push (const juce::String& target, float v)
+    {
+        {
+            const juce::ScopedLock sl (queueLock);
+            queue.push_back ({ target, v });
+        }
+        triggerAsyncUpdate();
+    }
+    void handleAsyncUpdate() override
+    {
+        std::vector<std::pair<juce::String, float>> events;
+        {
+            const juce::ScopedLock sl (queueLock);
+            events.swap (queue);
+        }
+        for (auto& e : events)
+        {
+            if (e.first.isEmpty()) saveAssigns();
+            else if (isButton (e.first)) performAction (e.first);
+            else if (e.first == "pitch") uiBend = juce::roundToInt (e.second * 16383.0f);
+            else if (auto* p = state.getParameter (e.first)) p->setValueNotifyingHost (e.second);
+        }
+    }
+    juce::File assignFile() const
+    { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("XS30Assign.xml"); }
+    void saveAssigns()
+    {
+        juce::XmlElement xml ("Assign");
+        {
+            const juce::ScopedLock sl (lock);
+            for (auto& a : assigns)
+            {
+                auto* e = xml.createNewChildElement ("A");
+                e->setAttribute ("code", a.first);
+                e->setAttribute ("target", a.second);
+            }
+        }
+        xml.writeTo (assignFile());
+    }
+    void loadAssigns()
+    {
+        if (auto xml = juce::parseXML (assignFile()))
+            for (auto* e : xml->getChildIterator())
+                assigns[e->getIntAttribute ("code")] = e->getStringAttribute ("target");
+    }
+
+    std::map<int, juce::String> assigns;
+    juce::String learning;
+    int lastValue[128] = {};
+    juce::CriticalSection queueLock;
+    std::vector<std::pair<juce::String, float>> queue;
+
     struct Part
     {
         std::shared_ptr<Instrument> instrument;
@@ -195,6 +449,10 @@ private:
         t.setProperty ("folder", folder.getFullPathName(), nullptr);
         t.setProperty ("timbre", parts[0].file.getFullPathName(), nullptr);
         t.setProperty ("timbre2", parts[1].file.getFullPathName(), nullptr);
+        t.setProperty ("timbre3", parts[2].file.getFullPathName(), nullptr);
+        t.setProperty ("timbre4", parts[3].file.getFullPathName(), nullptr);
+        for (int i = 0; i < 8; ++i)
+            t.setProperty ("pad" + juce::String (i), pads[i].file.getFullPathName(), nullptr);
         return t;
     }
     void restore (juce::ValueTree t, bool withFolder)
@@ -202,8 +460,15 @@ private:
         state.replaceState (t);
         auto dir = t["folder"].toString();
         if (withFolder && dir.isNotEmpty()) folder = juce::File (dir);
-        const juce::String paths[] = { t["timbre"].toString(), t["timbre2"].toString() };
-        for (int i = 0; i < 2; ++i)
+        if (withFolder)
+            for (int i = 0; i < 8; ++i)
+            {
+                const auto path = t["pad" + juce::String (i)].toString();
+                if (path.isEmpty() || ! juce::File (path).existsAsFile() || ! loadPad (i, juce::File (path))) clearPad (i);
+            }
+        const juce::String paths[] = { t["timbre"].toString(), t["timbre2"].toString(),
+                                       t["timbre3"].toString(), t["timbre4"].toString() };
+        for (int i = 0; i < numTracks; ++i)
         {
             if (paths[i].isNotEmpty() && juce::File (paths[i]).existsAsFile())
             {
@@ -235,7 +500,7 @@ private:
             const int ch = m.getChannel(), key = m.getNoteNumber();
             auto& h = held[ch - 1][key];
             // solta exatamente o que foi tocado, mesmo se o modo ou transpose mudou
-            for (int i = 0; i < 2; ++i)
+            for (int i = 0; i < numTracks; ++i)
                 if (h.note[i] > 0)
                 {
                     parts[i].midi.addEvent (juce::MidiMessage::noteOff (ch, h.note[i] - 1), at);
@@ -246,11 +511,9 @@ private:
 
             const int note = juce::jlimit (0, 127, key + shift);
             const auto vel = (juce::uint8) juce::jlimit (1, 127, juce::roundToInt (std::pow (m.getFloatVelocity(), curve) * 127.0f));
-            const bool toUpper = mode != split || key >= point;
-            const bool toLower = mode == dual || (mode == split && key < point);
-            const bool use[] = { toUpper, toLower };
-            for (int i = 0; i < 2; ++i)
-                if (use[i])
+            // no split, a pista 2 toca à esquerda e as outras à direita
+            for (int i = 0; i < numTracks; ++i)
+                if (mode != split || (i == 1) == (key < point))
                 {
                     parts[i].midi.addEvent (juce::MidiMessage::noteOn (ch, note, vel), at);
                     h.note[i] = note + 1;
@@ -261,11 +524,14 @@ private:
 public:
     std::atomic<int> pendingSplit { -1 };
 private:
-    struct Held { int note[2] = { 0, 0 }; };
+    struct Held { int note[numTracks] = {}; };
     Held held[16][128];
     juce::CriticalSection lock;
     Loader loader;
-    Part parts[2];
+    Part parts[numTracks];
+    Pad pads[8];
+    std::atomic<int> playingPad { -1 };
+    double padPosition = 0.0;
     juce::AudioBuffer<float> temp;
     juce::dsp::StateVariableTPTFilter<float> filter;
     juce::dsp::Chorus<float> chorus;
@@ -287,13 +553,156 @@ static int categoryFor (const juce::String& folderName)
     return 8;
 }
 
+// Visual de painel de sintetizador
+namespace cor
+{
+    const juce::Colour painel (0xff1b1c1f), secao (0xff25262a), borda (0xff45474e), texto (0xffd8d9dc),
+        fraco (0xff8d9098), led (0xffff8a1f), lcd (0xffffa53a), lcdTinta (0xff241300);
+}
+
+struct PainelLook : juce::LookAndFeel_V4
+{
+    PainelLook()
+    {
+        setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff101113));
+        setColour (juce::ComboBox::outlineColourId, cor::borda);
+        setColour (juce::ComboBox::textColourId, cor::texto);
+        setColour (juce::ComboBox::arrowColourId, cor::led);
+        setColour (juce::Label::textColourId, cor::texto);
+        setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff17181a));
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, juce::Colour (0xff7a3f0a));
+    }
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos, float from, float to, juce::Slider&) override
+    {
+        auto area = juce::Rectangle<int> (x, y, w, h).toFloat();
+        const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.5f - 4.0f;
+        const auto c = area.getCentre();
+        const float angle = from + pos * (to - from);
+        for (int i = 0; i <= 10; ++i) // marcas da escala
+        {
+            const float t = from + (to - from) * i / 10.0f;
+            g.setColour (i / 10.0f <= pos ? cor::led : cor::borda);
+            g.fillEllipse (juce::Rectangle<float> (2.6f, 2.6f).withCentre (c.getPointOnCircumference (r + 2.5f, t)));
+        }
+        auto cap = juce::Rectangle<float> (r * 1.7f, r * 1.7f).withCentre (c);
+        g.setColour (juce::Colours::black.withAlpha (0.5f));
+        g.fillEllipse (cap.translated (0, 3));
+        g.setGradientFill ({ juce::Colour (0xff5a5c63), c.x, cap.getY(), juce::Colour (0xff121315), c.x, cap.getBottom(), false });
+        g.fillEllipse (cap);
+        g.setGradientFill ({ juce::Colour (0xff2c2e33), c.x, cap.getY(), juce::Colour (0xff3b3d43), c.x, cap.getBottom(), false });
+        g.fillEllipse (cap.reduced (r * 0.18f));
+        g.setColour (juce::Colours::white);
+        g.drawLine ({ c.getPointOnCircumference (r * 0.3f, angle), c.getPointOnCircumference (r * 0.8f, angle) }, 2.5f);
+    }
+    void drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, float pos, float, float,
+                           juce::Slider::SliderStyle, juce::Slider& s) override
+    {
+        const float cx = x + w * 0.5f;
+        const bool wheel = s.getName() == "pitch";
+        if (wheel)
+        {
+            auto body = juce::Rectangle<float> (cx - 17, (float) y - 4, 34, (float) h + 8);
+            g.setGradientFill ({ juce::Colour (0xff0c0d0e), body.getCentreX(), body.getY(), juce::Colour (0xff34363b), body.getCentreX(), body.getCentreY(), false });
+            g.fillRoundedRectangle (body, 6);
+            g.setColour (cor::led);
+            g.fillRoundedRectangle (cx - 15, pos - 3, 30, 6, 2);
+            return;
+        }
+        g.setColour (juce::Colours::black);
+        g.fillRoundedRectangle (cx - 3, (float) y, 6, (float) h, 3);
+        g.setColour (cor::borda);
+        for (int i = 0; i <= 8; ++i) g.fillRect (cx - 16, y + h * i / 8.0f, 8.0f, 1.0f);
+        auto cap = juce::Rectangle<float> (30, 15).withCentre ({ cx, pos });
+        g.setGradientFill ({ juce::Colour (0xff6a6c74), cx, cap.getY(), juce::Colour (0xff232428), cx, cap.getBottom(), false });
+        g.fillRoundedRectangle (cap, 3);
+        g.setColour (juce::Colours::white);
+        g.fillRect (cap.getX() + 3, pos - 1, cap.getWidth() - 6, 2.0f);
+    }
+    // botão de borracha com LED; os pads de favorito acendem inteiros
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
+    {
+        auto r = b.getLocalBounds().toFloat().reduced (1.5f);
+        const bool on = b.getToggleState(), pad = b.getName() == "pad";
+        auto base = pad ? (on ? juce::Colour (0xffd9731a) : juce::Colour (0xffb9bbc1))
+                        : juce::Colour (on ? 0xff4a4c53 : 0xff36383e);
+        if (over) base = base.brighter (0.12f);
+        if (down) base = base.darker (0.25f);
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        g.fillRoundedRectangle (r.translated (0, 1.5f), 4);
+        g.setGradientFill ({ base.brighter (0.12f), 0, r.getY(), base.darker (0.2f), 0, r.getBottom(), false });
+        g.fillRoundedRectangle (r, 4);
+        if (! pad && b.getName() != "salvar")
+        {
+            g.setColour (on ? cor::led : juce::Colour (0xff17181a));
+            g.fillRoundedRectangle (r.getCentreX() - 9, r.getY() + 3, 18, 3, 1.5f);
+        }
+    }
+    void drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool) override
+    {
+        const bool pad = b.getName() == "pad", track = b.getName() == "pista";
+        g.setColour ((pad ? juce::Colour (0xff17181a) : cor::texto).withAlpha (b.isEnabled() ? 1.0f : 0.35f));
+        const bool small = b.getButtonText().containsChar ('\n'), thin = b.getName() == "salvar";
+        g.setFont (juce::FontOptions (small || thin ? 11.0f : (pad ? 17.0f : (track ? 11.0f : 12.0f)), juce::Font::bold));
+        g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (3, thin ? 0 : 3).withTrimmedTop (pad ? 0 : (thin ? 4 : 5)),
+                          juce::Justification::centred, track || pad ? 3 : 1);
+    }
+};
+
+// Camada que aparece no modo ASSIGN: clicar escolhe o controle em vez de acioná-lo
+class AssignLayer : public juce::Component
+{
+public:
+    struct Item { juce::Component* comp; juce::String target, name; };
+    std::vector<Item> items;
+    explicit AssignLayer (XS30& p) : proc (p) {}
+    std::function<void (const juce::String&)> onMessage;
+
+    bool hitTest (int, int y) override { return y > 46; } // cabeçalho continua clicável
+    void paint (juce::Graphics& g) override
+    {
+        const auto waiting = proc.learningTarget();
+        g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+        for (auto& it : items)
+        {
+            const auto r = it.comp->getBounds();
+            const int code = proc.assignedCode (it.target);
+            const bool sel = it.target == waiting;
+            g.setColour (sel ? juce::Colour (0x8800c8ff) : juce::Colour (0x2200c8ff));
+            g.fillRect (r);
+            g.setColour (juce::Colour (0xff00c8ff));
+            g.drawRect (r, sel ? 3 : 1);
+            if (code < 0) continue;
+            const auto text = code < 1000 ? "CC " + juce::String (code) : "NOTA " + juce::String (code - 1000);
+            const auto tag = juce::Rectangle<int> (juce::jmin (r.getWidth(), 52), 15).withCentre (r.getCentre());
+            g.setColour (juce::Colours::black);
+            g.fillRect (tag);
+            g.setColour (juce::Colours::white);
+            g.drawText (text, tag, juce::Justification::centred);
+        }
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        for (auto& it : items)
+            if (it.comp->getBounds().contains (e.getPosition()))
+            {
+                if (e.mods.isPopupMenu()) { proc.unassign (it.target); onMessage ("Assign removido: " + it.name); }
+                else { proc.learn (it.target); onMessage (it.name + ": mexa no controlador MIDI"); }
+                repaint();
+                return;
+            }
+    }
+private:
+    XS30& proc;
+};
+
 class Editor : public juce::AudioProcessorEditor, private juce::ListBoxModel, private juce::Timer
 {
 public:
     explicit Editor (XS30& p) : AudioProcessorEditor (p), proc (p),
         keys (p.keyboard, juce::MidiKeyboardComponent::horizontalKeyboard)
     {
-        addAndMakeVisible (choose);
+        setLookAndFeel (&look);
+        add (choose);
         choose.onClick = [this]
         {
             chooser = std::make_unique<juce::FileChooser> ("Pasta de timbres", proc.folder);
@@ -312,18 +721,38 @@ public:
         }
         addAndMakeVisible (list);
         list.setModel (this);
-        list.setColour (juce::ListBox::backgroundColourId, juce::Colour (0xff101418));
+        list.setColour (juce::ListBox::backgroundColourId, cor::lcd);
+        list.setRowHeight (21);
 
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < numTracks; ++i)
         {
-            partButtons[i].onClick = [this, i] { editing = i; refresh(); };
+            partButtons[i].setName ("pista");
+            partButtons[i].onClick = [this, i]
+            {
+                editing = i;
+                list.deselectAllRows(); // permite repetir o mesmo timbre em outra pista
+                message ("Pista " + juce::String (i + 1) + ": escolha o timbre na lista");
+                refresh();
+            };
             add (partButtons[i]);
+            onButtons[i].setButtonText ("ON");
+            onButtons[i].setClickingTogglesState (true);
+            add (onButtons[i]);
+            onAttach[i] = std::make_unique<APVTS::ButtonAttachment> (proc.state, "on" + juce::String (i + 1), onButtons[i]);
+            clearButtons[i].setButtonText ("LIMPAR");
+            clearButtons[i].onClick = [this, i] { proc.clearTrack (i); refresh(); };
+            add (clearButtons[i]);
         }
-        static const char* modeNames[] = { "Single", "Split", "Dual", "Super Layer" };
-        for (int i = 0; i < 4; ++i)
+        static const char* modeNames[] = { "SPLIT", "DUAL", "SUPER LAYER" };
+        for (int i = 0; i < 3; ++i)
         {
             modes[i].setButtonText (modeNames[i]);
-            modes[i].onClick = [this, i] { setParam ("mode", (float) i); if (i == 0 || i == superLayer) editing = 0; refresh(); };
+            modes[i].onClick = [this, i]
+            {
+                const int next = (int) proc.value ("mode") == i + 1 ? single : i + 1;
+                setParam ("mode", (float) next);
+                                refresh();
+            };
             add (modes[i]);
         }
         add (learn);
@@ -352,76 +781,199 @@ public:
         for (int i = 0; i < numKnobs; ++i)
         {
             auto& s = sliders[i];
-            s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-            s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 70, 18);
+            const bool fader = i == 1 || i == 2 || i >= 11; // faders das pistas
+            s.setSliderStyle (fader ? juce::Slider::LinearVertical : juce::Slider::RotaryHorizontalVerticalDrag);
+            s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+            s.setPopupDisplayEnabled (true, false, this);
             addAndMakeVisible (s);
             attach[i] = std::make_unique<APVTS::SliderAttachment> (proc.state, knobs[i].id, s);
             s.textFromValueFunction = [] (double v) { return juce::String (v, v >= 100 ? 0 : (v < 0.1 && v > 0 ? 3 : 2)); };
             s.updateText();
-            labels[i].setText (knobs[i].name, juce::dontSendNotification);
+            labels[i].setText (juce::String (knobs[i].name).replace ("Nivel ", "").toUpperCase(), juce::dontSendNotification);
             labels[i].setJustificationType (juce::Justification::centred);
+            labels[i].setFont (juce::FontOptions (11.0f, juce::Font::bold));
             addAndMakeVisible (labels[i]);
         }
 
-        add (store);
-        store.setClickingTogglesState (true);
+        pitch.setName ("pitch");
+        pitch.setSliderStyle (juce::Slider::LinearVertical);
+        pitch.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        pitch.setRange (0, 16383, 1);
+        pitch.setValue (8192, juce::dontSendNotification);
+        pitch.onValueChange = [this] { proc.uiBend = (int) pitch.getValue(); };
+        pitch.onDragEnd = [this] { pitch.setValue (8192); };
+        addAndMakeVisible (pitch);
+
+        add (minus); add (plus);
+        minus.onClick = [this] { step (-1); };
+        plus.onClick = [this] { step (1); };
+
         for (int i = 0; i < 10; ++i)
         {
-            favs[i].setButtonText (juce::String (i));
+            favs[i].setName ("pad");
+            favs[i].setButtonText (juce::String (i + 1));
             favs[i].onClick = [this, i] { favorite (i); };
             add (favs[i]);
+            saves[i].setButtonText ("SALVAR");
+            saves[i].setName ("salvar");
+            saves[i].onClick = [this, i] { save (i); };
+            add (saves[i]);
         }
 
         addAndMakeVisible (display);
-        display.setJustificationType (juce::Justification::centred);
-        display.setColour (juce::Label::backgroundColourId, juce::Colour (0xff0b2b33));
-        display.setColour (juce::Label::textColourId, juce::Colour (0xff7ff0ff));
-        display.setFont (juce::FontOptions (19.0f, juce::Font::bold));
+        display.setJustificationType (juce::Justification::centredLeft);
+        display.setColour (juce::Label::backgroundColourId, cor::lcd);
+        display.setColour (juce::Label::textColourId, cor::lcdTinta);
+        display.setFont (juce::FontOptions (22.0f, juce::Font::bold));
+
+        for (int i = 0; i < 8; ++i)
+        {
+            audioPads[i].setName ("pad");
+            audioPads[i].onClick = [this, i] { pressPad (i); };
+            add (audioPads[i]);
+        }
+        add (padLoop); add (padStop); add (padChange);
+        padLoop.setClickingTogglesState (true);
+        padChange.setClickingTogglesState (true);
+        loopAttach = std::make_unique<APVTS::ButtonAttachment> (proc.state, "padloop", padLoop);
+        padStop.onClick = [this] { proc.stopPads(); refresh(); };
+        padLevel.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+        padLevel.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        padLevel.setPopupDisplayEnabled (true, false, this);
+        addAndMakeVisible (padLevel);
+        levelAttach = std::make_unique<APVTS::SliderAttachment> (proc.state, "padlevel", padLevel);
+
+        mod.setName ("pitch"); // mesmo desenho de roda
+        mod.setSliderStyle (juce::Slider::LinearVertical);
+        mod.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        addAndMakeVisible (mod);
+        modAttach = std::make_unique<APVTS::SliderAttachment> (proc.state, "modulation", mod);
 
         keys.setOctaveForMiddleC (4);
+        keys.setAvailableRange (36, 96); // 61 teclas
+        keys.setScrollButtonsVisible (false);
         addAndMakeVisible (keys);
-        setSize (1000, 640);
+        setSize (1310, 668);
+        setupAssign();
         scan();
         refresh();
         startTimerHz (8);
     }
+    ~Editor() override { proc.uiAction = nullptr; proc.learn ({}); setLookAndFeel (nullptr); }
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff23272e));
+        g.fillAll (cor::painel);
+        g.setGradientFill ({ juce::Colour (0xff303237), 0, 0, cor::painel, 0, 120, false });
+        g.fillRect (0, 0, getWidth(), 120);
+        g.setColour (cor::led);
+        g.fillRect (0, 44, getWidth(), 2);
         g.setColour (juce::Colours::white);
-        g.setFont (juce::FontOptions (24.0f, juce::Font::bold));
-        g.drawText ("XS-30  SAMPLER", 14, 8, 300, 30, juce::Justification::centredLeft);
-        g.setFont (juce::FontOptions (14.0f));
-        g.drawText ("Favoritos", 310, 498, 80, 28, juce::Justification::centredLeft);
+        g.setFont (juce::FontOptions (27.0f, juce::Font::bold | juce::Font::italic));
+        g.drawText ("XS-30", getWidth() - 320, 6, 300, 32, juce::Justification::centredRight);
+        g.setColour (cor::fraco);
+        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        g.drawText ("SAMPLER SYNTHESIZER", getWidth() - 540, 12, 300, 24, juce::Justification::centredRight);
+
+        auto section = [&g] (int x, int y, int w, int h, const char* title)
+        {
+            g.setColour (cor::secao);
+            g.fillRoundedRectangle ((float) x, (float) y, (float) w, (float) h, 6);
+            g.setColour (cor::borda);
+            g.drawRoundedRectangle ((float) x, (float) y, (float) w, (float) h, 6, 1);
+            g.setColour (cor::fraco);
+            g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            g.drawText (title, x, y + 4, w, 14, juce::Justification::centred);
+        };
+        section (12, 54, 302, 408, "PISTAS");
+        section (322, 54, 300, 200, "CONTROLE");
+        section (322, 262, 300, 200, "TECLADO");
+        section (630, 54, 440, 408, "");
+        section (1078, 54, 220, 408, "PADS DE TIMBRES");
+        section (12, 470, 1286, 74, "");
+        g.setColour (cor::fraco);
+        g.drawText ("PADS DE AUDIO", 20, 500, 104, 16, juce::Justification::centred);
+        g.drawText ("NIVEL", 1232, 528, 60, 14, juce::Justification::centred);
+
+        g.setColour (juce::Colours::black); // moldura do visor
+        g.fillRoundedRectangle (640, 64, 420, 262, 8);
+        g.setColour (cor::fraco);
+        g.drawText ("PITCH", 10, 648, 52, 16, juce::Justification::centred);
+        g.drawText ("MOD", 64, 648, 52, 16, juce::Justification::centred);
     }
     void resized() override
     {
-        choose.setBounds (820, 10, 166, 28);
-        for (int i = 0; i < 11; ++i) cats[i].setBounds (14 + (i % 6) * 163, 46 + (i / 6) * 32, 157, 28);
-        list.setBounds (14, 116, 280, 410);
-        display.setBounds (310, 116, 676, 52);
-        for (int i = 0; i < 2; ++i) partButtons[i].setBounds (310 + i * 340, 174, 336, 30);
-        for (int i = 0; i < 4; ++i) modes[i].setBounds (310 + i * 128, 210, 122, 28);
-        learn.setBounds (826, 210, 160, 28);
+        // volume e as 4 pistas
+        labels[0].setBounds (60, 92, 80, 16);
+        sliders[0].setBounds (150, 68, 70, 68);
+        static const int faders[] = { 1, 2, 11, 12 };
+        for (int i = 0; i < numTracks; ++i)
+        {
+            const int x = 18 + i * 73;
+            partButtons[i].setBounds (x, 138, 71, 62);
+            onButtons[i].setBounds (x, 204, 71, 26);
+            sliders[faders[i]].setBounds (x, 242, 71, 166);
+            labels[faders[i]].setBounds (x, 410, 71, 14);
+            clearButtons[i].setBounds (x, 428, 71, 28);
+        }
+        // oito knobs
+        static const int order[] = { 3, 4, 5, 8, 6, 7, 9, 10 };
+        for (int n = 0; n < 8; ++n)
+        {
+            const int i = order[n], x = 196 + (n % 4) * 73, y = 72 + (n / 4) * 90;
+            sliders[i].setBounds (x, y, 72, 68);
+            labels[i].setBounds (x - 2, y + 68, 76, 14);
+        }
+        modes[0].setBounds (200, 282, 140, 34);
+        modes[2].setBounds (344, 282, 140, 34);
+        modes[1].setVisible (false); // com 4 pistas, o Dual não é mais preciso
+        learn.setBounds (200, 320, 284, 30);
         for (int i = 0; i < 6; ++i)
         {
-            boxLabels[i].setBounds (310 + i * 113, 242, 108, 18);
-            boxes[i].setBounds (310 + i * 113, 260, 108, 26);
+            const int x = 200 + (i % 3) * 96, y = 356 + (i / 3) * 52;
+            boxLabels[i].setBounds (x - 2, y, 96, 16);
+            boxes[i].setBounds (x, y + 17, 92, 26);
         }
-        for (int i = 0; i < numKnobs; ++i)
+        // visor, partes e categorias
+        display.setBounds (518, 72, 404, 40);
+        list.setBounds (518, 114, 404, 204);
+        minus.setBounds (510, 332, 207, 30);
+        plus.setBounds (723, 332, 207, 30);
+        // as colunas do meio e da direita andam 130 px para abrir espaço às pistas
+        auto shift = [] (juce::Component& c) { c.setTopLeftPosition (c.getX() + 130, c.getY()); };
+        for (int i = 0; i < 11; ++i)
+            cats[i].setBounds (510 + (i % 6) * 70, 370 + (i / 6) * 42, 68, 38);
+        choose.setBounds (860, 412, 70, 38);
+        // pads de favoritos
+        for (int i = 0; i < 10; ++i)
         {
-            int x = 310 + (i % 6) * 113, y = 296 + (i / 6) * 100;
-            labels[i].setBounds (x, y, 108, 18);
-            sliders[i].setBounds (x, y + 18, 108, 78);
+            const int x = 960 + (i % 2) * 100, y = 72 + (i / 2) * 77;
+            favs[i].setBounds (x, y, 96, 52);
+            saves[i].setBounds (x, y + 53, 96, 19);
         }
-        for (int i = 0; i < 10; ++i) favs[i].setBounds (392 + i * 45, 498, 41, 28);
-        store.setBounds (856, 498, 130, 28);
-        keys.setBounds (14, 540, 972, 88);
+        for (int i = 3; i <= 10; ++i) { shift (sliders[i]); shift (labels[i]); }
+        for (int i = 0; i < 3; ++i) shift (modes[i]);
+        for (int i = 0; i < 6; ++i) { shift (boxes[i]); shift (boxLabels[i]); }
+        for (int i = 0; i < 11; ++i) shift (cats[i]);
+        for (int i = 0; i < 10; ++i) { shift (favs[i]); shift (saves[i]); }
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &learn, &display, &list, &minus, &plus, &choose })
+            shift (*c);
+
+        for (int i = 0; i < 8; ++i) audioPads[i].setBounds (130 + i * 114, 478, 110, 58);
+        padLoop.setBounds (1052, 478, 80, 28);
+        padStop.setBounds (1052, 508, 80, 28);
+        padChange.setBounds (1138, 478, 90, 58);
+        padLevel.setBounds (1238, 476, 48, 50);
+        pitch.setBounds (16, 562, 40, 80);
+        mod.setBounds (70, 562, 40, 80);
+        keys.setBounds (124, 552, 1174, 108);
+        assignButton.setBounds (14, 8, 130, 32);
+        clearButton.setBounds (150, 8, 130, 32);
+        layer.setBounds (getLocalBounds());
+        keys.setKeyWidth (1174 / 36.0f); // 36 teclas brancas
     }
 private:
     void add (juce::TextButton& b)
     {
-        b.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff1f6f80));
         addAndMakeVisible (b);
     }
     void setParam (const char* id, float v)
@@ -433,6 +985,7 @@ private:
     }
     void timerCallback() override
     {
+        if (layer.isVisible()) layer.repaint();
         const int key = proc.pendingSplit.exchange (-1);
         if (key >= 0) setParam ("splitpoint", (float) key);
         refresh();
@@ -440,35 +993,142 @@ private:
     void refresh()
     {
         const int mode = (int) proc.value ("mode");
-        if (mode == single || mode == superLayer) editing = 0;
         for (int i = 0; i < 11; ++i) cats[i].setToggleState (i == current, juce::dontSendNotification);
-        for (int i = 0; i < 4; ++i) modes[i].setToggleState (i == mode, juce::dontSendNotification);
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < 3; ++i) modes[i].setToggleState (i + 1 == mode, juce::dontSendNotification);
+        for (int i = 0; i < numTracks; ++i)
         {
-            partButtons[i].setButtonText ((i == 0 ? "UPPER: " : "LOWER: ") + proc.partName (i));
+            partButtons[i].setButtonText (juce::String (i + 1) + "\n" + proc.partName (i));
             partButtons[i].setToggleState (i == editing, juce::dontSendNotification);
         }
-        partButtons[1].setEnabled (mode == split || mode == dual);
         learn.setToggleState (proc.learnSplit.load(), juce::dontSendNotification);
-        learn.setButtonText (proc.learnSplit.load() ? "Toque uma tecla..." : "Definir split");
+        learn.setButtonText (proc.learnSplit.load() ? "TOQUE UMA TECLA..." : "DEFINIR PONTO DO SPLIT");
         learn.setEnabled (mode == split);
         boxes[0].setEnabled (mode == split);
         boxes[1].setEnabled (mode == superLayer);
         boxes[2].setEnabled (mode == superLayer);
-        for (int i = 0; i < 10; ++i) favs[i].setToggleState (proc.hasFavorite (i), juce::dontSendNotification);
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto f = proc.padFile (i);
+            audioPads[i].setButtonText (f == juce::File() ? juce::String (i + 1) + "  +" : f.getFileNameWithoutExtension());
+            audioPads[i].setToggleState (proc.currentPad() == i, juce::dontSendNotification);
+        }
+        const auto names = proc.favoriteNames();
+        for (int i = 0; i < 10; ++i)
+        {
+            favs[i].setButtonText (juce::String (i + 1) + (names[i].isEmpty() ? juce::String() : "\n" + names[i]));
+            favs[i].setToggleState (names[i].isNotEmpty(), juce::dontSendNotification);
+            saves[i].setButtonText (confirming == i ? "CONFIRMA?" : "SALVAR");
+        }
     }
     void favorite (int i)
     {
-        if (store.getToggleState())
+        confirming = -1;
+        const auto pad = "Pad " + juce::String (i + 1);
+        message (proc.loadFavorite (i) ? pad + " carregado" : pad + " vazio: monte as pistas e clique em SALVAR");
+        refresh();
+    }
+    void save (int i)
+    {
+        const auto pad = "Pad " + juce::String (i + 1);
+        if (proc.hasFavorite (i) && confirming != i) // evita apagar um pad sem querer
         {
-            const bool ok = proc.saveFavorite (i);
-            store.setToggleState (false, juce::dontSendNotification);
-            message ((ok ? "Favorito gravado: " : "Erro ao gravar favorito ") + juce::String (i));
+            confirming = i;
+            message (pad + " ja tem som: clique de novo para substituir");
         }
         else
-            message (proc.loadFavorite (i) ? "Favorito " + juce::String (i) + ": " + proc.partName (0)
-                                           : "Favorito " + juce::String (i) + " vazio");
+        {
+            confirming = -1;
+            message (proc.saveFavorite (i) ? pad + " salvo" : "Erro ao salvar o " + pad);
+        }
         refresh();
+    }
+    void step (int delta)
+    {
+        if (shown.isEmpty()) return;
+        const int row = list.getSelectedRow();
+        list.selectRow (row < 0 ? 0 : juce::jlimit (0, shown.size() - 1, row + delta));
+    }
+    void pressPad (int i)
+    {
+        if (padChange.getToggleState() || proc.padFile (i) == juce::File())
+        {
+            padChange.setToggleState (false, juce::dontSendNotification);
+            chooser = std::make_unique<juce::FileChooser> ("Audio do pad " + juce::String (i + 1),
+                proc.folder, "*.wav;*.mp3;*.aif;*.aiff;*.flac;*.ogg");
+            juce::Component::SafePointer<Editor> safe (this);
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                [safe, i] (const juce::FileChooser& c)
+                {
+                    const auto f = c.getResult();
+                    if (safe == nullptr || ! f.existsAsFile()) return;
+                    safe->message (safe->proc.loadPad (i, f) ? "Pad " + juce::String (i + 1) + ": " + f.getFileNameWithoutExtension()
+                                                             : "Nao consegui abrir o audio");
+                    safe->refresh();
+                });
+        }
+        else proc.togglePad (i);
+        refresh();
+    }
+    void setupAssign()
+    {
+        auto item = [this] (juce::Component& c, const juce::String& target, const juce::String& name)
+        { layer.items.push_back ({ &c, target, name }); };
+        for (int i = 0; i < numKnobs; ++i) item (sliders[i], knobs[i].id, knobs[i].name);
+        static const char* boxIds[] = { "splitpoint", "layers", "detune", "transpose", "octave", "touch" };
+        for (int i = 0; i < 6; ++i) item (boxes[i], boxIds[i], boxLabels[i].getText());
+        for (int i = 0; i < 3; i += 2) item (modes[i], "btn:mode" + juce::String (i + 1), modes[i].getButtonText());
+        item (learn, "btn:learnsplit", "Ponto do split");
+        for (int i = 0; i < numTracks; ++i)
+        {
+            const auto n = juce::String (i + 1);
+            item (partButtons[i], "btn:part" + juce::String (i), "Pista " + n);
+            item (onButtons[i], "btn:on" + juce::String (i), "Liga pista " + n);
+            item (clearButtons[i], "btn:clear" + juce::String (i), "Limpar pista " + n);
+        }
+        item (minus, "btn:minus", "Timbre anterior");
+        item (plus, "btn:plus", "Proximo timbre");
+        for (int i = 0; i < 11; ++i) item (cats[i], "btn:cat" + juce::String (i), categoryNames[i]);
+        for (int i = 0; i < 10; ++i)
+        {
+            item (favs[i], "btn:fav" + juce::String (i), "Pad " + juce::String (i + 1));
+            item (saves[i], "btn:save" + juce::String (i), "Salvar pad " + juce::String (i + 1));
+        }
+        for (int i = 0; i < 8; ++i) item (audioPads[i], "btn:pad" + juce::String (i), "Pad " + juce::String (i + 1));
+        item (padLoop, "btn:padloop", "Loop");
+        item (padStop, "btn:padstop", "Parar");
+        item (padLevel, "padlevel", "Nivel dos pads");
+        item (pitch, "pitch", "Pitch");
+        item (mod, "modulation", "Modulation");
+
+        layer.onMessage = [this] (const juce::String& m) { message (m); };
+        addChildComponent (layer);
+        layer.setBounds (getLocalBounds());
+        add (assignButton);
+        assignButton.setClickingTogglesState (true);
+        assignButton.onClick = [this]
+        {
+            const bool on = assignButton.getToggleState();
+            layer.setVisible (on);
+            layer.toFront (false);
+            clearButton.setVisible (on);
+            proc.learn ({});
+            message (on ? "ASSIGN: clique num controle (botao direito remove)" : "Assign concluido");
+        };
+        add (clearButton);
+        clearButton.setVisible (false);
+        clearButton.onClick = [this] { proc.unassign ({}); layer.repaint(); message ("Todos os assigns removidos"); };
+
+        proc.uiAction = [this] (const juce::String& t)
+        {
+            const int n = t.getTrailingIntValue();
+            if (t.startsWith ("btn:cat")) { current = n; filterList(); }
+            else if (t.startsWith ("btn:part")) editing = n;
+            else if (t == "btn:minus") step (-1);
+            else if (t == "btn:plus") step (1);
+            else if (t == "btn:learnsplit") proc.learnSplit = true;
+            else if (t.startsWith ("btn:save")) save (n);
+            refresh();
+        };
     }
     void message (const juce::String& m) { display.setText (m, juce::dontSendNotification); }
     void scan()
@@ -504,10 +1164,14 @@ private:
     int getNumRows() override { return shown.size(); }
     void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool sel) override
     {
-        if (sel) g.fillAll (juce::Colour (0xff1f6f80));
-        g.setColour (juce::Colours::white);
+        if (sel) g.fillAll (cor::lcdTinta);
+        g.setColour (sel ? cor::lcd : cor::lcdTinta);
+        g.setFont (juce::FontOptions (15.0f, juce::Font::bold));
         if (row < shown.size())
-            g.drawText (shown[row].getFileNameWithoutExtension(), 8, 0, w - 10, h, juce::Justification::centredLeft);
+        {
+            g.drawText (juce::String (row + 1).paddedLeft ('0', 3), 8, 0, 40, h, juce::Justification::centredLeft);
+            g.drawText (shown[row].getFileNameWithoutExtension(), 52, 0, w - 60, h, juce::Justification::centredLeft);
+        }
     }
     void selectedRowsChanged (int row) override
     {
@@ -518,9 +1182,19 @@ private:
         }
     }
 
+    PainelLook look; // declarado primeiro: é destruído por último
     XS30& proc;
-    juce::TextButton choose { "Pasta de timbres..." }, learn { "Definir split" }, store { "Gravar favorito" };
-    juce::TextButton cats[11], partButtons[2], modes[4], favs[10];
+    juce::TextButton choose { "PASTA..." }, learn { "DEFINIR PONTO DO SPLIT" }, minus { "-" }, plus { "+" };
+    juce::Slider pitch, padLevel, mod;
+    juce::TextButton assignButton { "ASSIGN" }, clearButton { "LIMPAR ASSIGNS" };
+    AssignLayer layer { proc };
+    std::unique_ptr<APVTS::SliderAttachment> modAttach;
+    juce::TextButton audioPads[8], padLoop { "LOOP" }, padStop { "PARAR" }, padChange { "TROCAR" };
+    std::unique_ptr<APVTS::ButtonAttachment> loopAttach;
+    std::unique_ptr<APVTS::SliderAttachment> levelAttach;
+    juce::TextButton cats[11], partButtons[4], onButtons[4], clearButtons[4], modes[3], favs[10], saves[10];
+    int confirming = -1;
+    std::unique_ptr<APVTS::ButtonAttachment> onAttach[4];
     juce::ComboBox boxes[6];
     juce::ListBox list;
     juce::Label display, boxLabels[6], labels[numKnobs];
