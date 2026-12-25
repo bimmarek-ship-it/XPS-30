@@ -12,7 +12,92 @@ struct Region
     int loopStart = -1, loopEnd = -1;
     float gainDb = 0, tune = 0, pan = 0;
     int transpose = 0;
+    float hold = 0, decay = 0, sustain = 1; // queda do volume (SF2); sustain 1 = sem queda
 };
+
+// ---------- SoundFont 2 ----------
+// Um preset de SF2 vira um "arquivo virtual": banco.sf2/007 Nome.sf2p
+namespace sf2
+{
+    inline bool isPreset (const juce::File& f) { return f.hasFileExtension ("sf2p") && f.getParentDirectory().hasFileExtension ("sf2"); }
+
+    struct Data
+    {
+        juce::MemoryBlock phdr, pbag, pgen, inst, ibag, igen, shdr;
+        juce::int64 smplPos = 0, smplFrames = 0;
+    };
+
+    inline bool read (const juce::File& file, Data& d)
+    {
+        juce::FileInputStream in (file);
+        char id[4];
+        if (! in.openedOk() || in.read (id, 4) != 4 || std::memcmp (id, "RIFF", 4) != 0) return false;
+        in.readInt();
+        if (in.read (id, 4) != 4 || std::memcmp (id, "sfbk", 4) != 0) return false;
+        while (in.read (id, 4) == 4)
+        {
+            const auto size = (juce::int64) (juce::uint32) in.readInt();
+            const auto next = in.getPosition() + size + (size & 1);
+            if (std::memcmp (id, "LIST", 4) == 0) { in.read (id, 4); continue; } // entra na lista
+            if (std::memcmp (id, "smpl", 4) == 0) { d.smplPos = in.getPosition(); d.smplFrames = size / 2; }
+            auto grab = [&] (const char* name, juce::MemoryBlock& block)
+            { if (std::memcmp (id, name, 4) == 0 && size < 64 * 1024 * 1024) in.readIntoMemoryBlock (block, (ssize_t) size); };
+            grab ("phdr", d.phdr); grab ("pbag", d.pbag); grab ("pgen", d.pgen); grab ("inst", d.inst);
+            grab ("ibag", d.ibag); grab ("igen", d.igen); grab ("shdr", d.shdr);
+            if (! in.setPosition (next)) break;
+        }
+        return d.smplFrames > 0 && d.phdr.getSize() >= 76 && d.shdr.getSize() >= 92;
+    }
+
+    inline const juce::uint8* rec (const juce::MemoryBlock& b, int i, int size)
+    {
+        if (i < 0 || (size_t) (i + 1) * (size_t) size > b.getSize()) return nullptr;
+        return static_cast<const juce::uint8*> (b.getData()) + i * size;
+    }
+    inline int u16 (const juce::uint8* p) { return p[0] | (p[1] << 8); }
+    inline juce::int64 u32 (const juce::uint8* p) { return (juce::int64) juce::ByteOrder::littleEndianInt (p); }
+    inline juce::String text (const juce::uint8* p)
+    {
+        juce::String s;
+        for (int i = 0; i < 20 && p[i] != 0; ++i) s << (juce::juce_wchar) p[i];
+        return s.trim();
+    }
+
+    // lista os presets como arquivos virtuais (o número na frente é a posição no banco)
+    inline juce::Array<juce::File> presets (const juce::File& file)
+    {
+        juce::Array<juce::File> out;
+        Data d;
+        if (! read (file, d)) return out;
+        const int n = (int) (d.phdr.getSize() / 38) - 1; // o último é o marcador de fim
+        for (int i = 0; i < n; ++i)
+            out.add (file.getChildFile (juce::String (i).paddedLeft ('0', 3) + " "
+                                        + juce::File::createLegalFileName (text (rec (d.phdr, i, 38))) + ".sf2p"));
+        return out;
+    }
+
+    using Gens = std::map<int, int>; // gerador -> valor de 16 bits sem sinal
+
+    // zonas [de, ate) de um preset ou instrumento, já somadas à zona global
+    inline std::vector<Gens> zones (const juce::MemoryBlock& bag, const juce::MemoryBlock& gen, int from, int to, int terminal)
+    {
+        std::vector<Gens> out;
+        Gens global;
+        for (int z = from; z < to; ++z)
+        {
+            auto* a = rec (bag, z, 4);
+            auto* b = rec (bag, z + 1, 4);
+            if (a == nullptr || b == nullptr) break;
+            Gens g;
+            for (int i = u16 (a); i < u16 (b); ++i)
+                if (auto* p = rec (gen, i, 4)) g[u16 (p)] = u16 (p + 2);
+            if (g.count (terminal) == 0) { if (z == from) global = g; continue; }
+            for (auto& kv : global) g.emplace (kv.first, kv.second);
+            out.push_back (g);
+        }
+        return out;
+    }
+}
 struct Instrument { std::vector<Region> regions; juce::StringArray errors; };
 
 inline int parseNote (const juce::String& s)
@@ -35,7 +120,8 @@ public:
     {
         auto ins = std::make_shared<Instrument>();
         cache.clear(); total = 0;
-        if (f.hasFileExtension ("sfz")) loadSfz (f, *ins);
+        if (sf2::isPreset (f)) loadSf2 (f.getParentDirectory(), f.getFileName().getIntValue(), *ins);
+        else if (f.hasFileExtension ("sfz")) loadSfz (f, *ins);
         else addRegion (*ins, f, {}); // WAV solto: espalha pelo teclado, raiz = C4
         cache.clear();
         return ins;
@@ -92,6 +178,83 @@ private:
             g.loopEnd = g.data->getNumSamples() - 2;
         g.loop = g.loop && g.loopEnd > g.loopStart;
         ins.regions.push_back (g);
+    }
+
+    void loadSf2 (const juce::File& file, int preset, Instrument& ins)
+    {
+        sf2::Data d;
+        if (! sf2::read (file, d)) return;
+        juce::FileInputStream in (file);
+        auto* p = sf2::rec (d.phdr, preset, 38);
+        auto* pn = sf2::rec (d.phdr, preset + 1, 38);
+        if (! in.openedOk() || p == nullptr || pn == nullptr) return;
+        std::map<int, std::shared_ptr<juce::AudioBuffer<float>>> samples;
+
+        for (auto& pz : sf2::zones (d.pbag, d.pgen, sf2::u16 (p + 24), sf2::u16 (pn + 24), 41))
+        {
+            const int index = pz.at (41);
+            auto* a = sf2::rec (d.inst, index, 22);
+            auto* b = sf2::rec (d.inst, index + 1, 22);
+            if (a == nullptr || b == nullptr) continue;
+            for (auto& iz : sf2::zones (d.ibag, d.igen, sf2::u16 (a + 20), sf2::u16 (b + 20), 53))
+            {
+                auto raw = [] (const sf2::Gens& g, int id, int def) { auto i = g.find (id); return i == g.end() ? def : i->second; };
+                auto val = [&] (int id, int def) { return (int) (juce::int16) raw (iz, id, def); };
+                auto add = [&] (int id) { return (int) (juce::int16) raw (pz, id, 0); }; // o preset soma
+                const int id = iz.at (53);
+                auto* h = sf2::rec (d.shdr, id, 46);
+                if (h == nullptr) continue;
+
+                Region g;
+                const int ik = raw (iz, 43, 0x7f00), pk = raw (pz, 43, 0x7f00);
+                const int iv = raw (iz, 44, 0x7f00), pv = raw (pz, 44, 0x7f00);
+                g.lokey = juce::jmax (ik & 255, pk & 255); g.hikey = juce::jmin (ik >> 8, pk >> 8);
+                g.lovel = juce::jmax (iv & 255, pv & 255); g.hivel = juce::jmin (iv >> 8, pv >> 8);
+                if (g.lokey > g.hikey || g.lovel > g.hivel) continue;
+
+                const auto start = sf2::u32 (h + 20) + val (0, 0) + 32768LL * val (4, 0);
+                const auto end = sf2::u32 (h + 24) + val (1, 0) + 32768LL * val (12, 0);
+                const auto loopStart = sf2::u32 (h + 28) + val (2, 0) + 32768LL * val (45, 0);
+                const auto loopEnd = sf2::u32 (h + 32) + val (3, 0) + 32768LL * val (50, 0);
+                const auto len = end - start;
+                if (start < 0 || len < 4 || end > d.smplFrames || len > 48000 * 120) continue;
+
+                auto& buf = samples[(int) start];
+                if (buf == nullptr || buf->getNumSamples() != (int) len)
+                {
+                    total += len * 8;
+                    if (total > (juce::int64) 1024 * 1024 * 1024) { ins.errors.add ("memoria"); return; }
+                    juce::HeapBlock<juce::int16> pcm ((size_t) len);
+                    in.setPosition (d.smplPos + start * 2);
+                    if (in.read (pcm.get(), (int) (len * 2)) != (int) (len * 2)) continue;
+                    buf = std::make_shared<juce::AudioBuffer<float>> (2, (int) len);
+                    for (int i = 0; i < (int) len; ++i)
+                    {
+                        const float v = (juce::int16) juce::ByteOrder::swapIfBigEndian ((juce::uint16) pcm[i]) / 32768.0f;
+                        buf->setSample (0, i, v); buf->setSample (1, i, v);
+                    }
+                }
+                g.data = buf;
+                g.rate = juce::jlimit (4000.0, 192000.0, (double) sf2::u32 (h + 36));
+                const int root = val (58, -1);
+                g.root = root >= 0 && root < 128 ? root : (h[40] < 128 ? (int) h[40] : 60);
+                g.tune = (float) (100 * (val (51, 0) + add (51)) + val (52, 0) + add (52) + (juce::int8) h[41]);
+                g.pan = juce::jlimit (-1.0f, 1.0f, (val (17, 0) + add (17)) / 500.0f);
+                g.gainDb = -0.04f * juce::jlimit (0, 1440, val (48, 0) + add (48));
+                auto seconds = [] (int timecents) { return (float) std::pow (2.0, juce::jlimit (-12000, 8000, timecents) / 1200.0); };
+                const int drop = juce::jlimit (0, 1440, val (37, 0) + add (37)); // centibels abaixo do pico
+                if (drop > 0)
+                {
+                    g.hold = seconds (val (35, -12000) + add (35));
+                    g.decay = seconds (val (36, -12000) + add (36));
+                    g.sustain = drop >= 1000 ? 0.0f : juce::Decibels::decibelsToGain (-drop / 10.0f);
+                }
+                g.loopStart = (int) (loopStart - start);
+                g.loopEnd = juce::jmin ((int) (loopEnd - start) - 1, (int) len - 2);
+                g.loop = (val (54, 0) & 1) != 0 && g.loopStart >= 0 && g.loopEnd > g.loopStart;
+                ins.regions.push_back (g);
+            }
+        }
     }
 
     void loadSfz (const juce::File& f, Instrument& ins)
@@ -181,9 +344,9 @@ public:
         const int copies = juce::jlimit (1, 5, params.copies); // Super Layer
         const float norm = 1.0f / std::sqrt ((float) copies);
         int found = 0;
-        for (auto& r : instrument->regions) // até 4 regiões por nota
+        for (auto& r : instrument->regions) // até 8 regiões por nota (SF2 estéreo usa duas)
         {
-            if (found >= 4 || note < r.lokey || note > r.hikey || v < r.lovel || v > r.hivel) continue;
+            if (found >= 8 || note < r.lokey || note > r.hikey || v < r.lovel || v > r.hivel) continue;
             ++found;
             for (int c = 0; c < copies; ++c)
             {
@@ -192,6 +355,11 @@ public:
                 layers[count++] = { &r, 0.0,
                     std::pow (2.0, (note + r.transpose - r.root + (r.tune + cents) / 100.0) / 12.0) * r.rate / getSampleRate(),
                     juce::Decibels::decibelsToGain (r.gainDb) * norm };
+                if (r.sustain < 1.0f) // 100 dB de queda em r.decay segundos
+                {
+                    layers[count - 1].holdLeft = (int) (r.hold * getSampleRate());
+                    layers[count - 1].fall = (float) std::pow (10.0, -5.0 / juce::jmax (1.0, r.decay * getSampleRate()));
+                }
             }
         }
         if (count == 0) { clearCurrentNote(); return; }
@@ -231,11 +399,14 @@ public:
                 if (r.loop) while (y.pos >= r.loopEnd + 1) y.pos -= r.loopEnd + 1 - r.loopStart;
                 const int i = (int) y.pos;
                 if (i >= r.data->getNumSamples() - 1) continue;
+                if (y.holdLeft > 0) --y.holdLeft;
+                else if (y.env > r.sustain) y.env = juce::jmax (r.sustain, y.env * y.fall);
+                if (y.env < 0.00002f) continue;
                 alive = true;
                 const float a = (float) (y.pos - i);
                 auto read = [&] (int ch) { auto* d = r.data->getReadPointer (ch); return d[i] + a * (d[i + 1] - d[i]); };
-                l  += read (0) * y.gain * juce::jmin (1.0f, 1.0f - r.pan);
-                rr += read (1) * y.gain * juce::jmin (1.0f, 1.0f + r.pan);
+                l  += read (0) * y.gain * y.env * juce::jmin (1.0f, 1.0f - r.pan);
+                rr += read (1) * y.gain * y.env * juce::jmin (1.0f, 1.0f + r.pan);
                 y.pos += y.step * bend * vibrato;
             }
             out.addSample (0, s, l * env);
@@ -244,10 +415,10 @@ public:
         }
     }
 private:
-    struct Layer { const Region* region; double pos, step; float gain; };
+    struct Layer { const Region* region; double pos, step; float gain; int holdLeft = 0; float env = 1.0f, fall = 1.0f; };
     std::shared_ptr<Instrument>& instrument;
     VoiceParams& params;
-    Layer layers[20] {};
+    Layer layers[40] {};
     int count = 0;
     float level = 1.0f;
     double bend = 1.0, lfo = 0.0;

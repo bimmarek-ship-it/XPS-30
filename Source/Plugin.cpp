@@ -264,6 +264,13 @@ public:
         if (auto current = snapshot().createXml()) slot->addChildElement (current.release());
         return xml->writeTo (favoritesFile());
     }
+    bool clearFavorite (int i)
+    {
+        auto xml = juce::parseXML (favoritesFile());
+        if (xml == nullptr) return false;
+        if (auto* slot = xml->getChildByName ("F" + juce::String (i))) xml->removeChildElement (slot, true);
+        return xml->writeTo (favoritesFile());
+    }
     bool loadFavorite (int i)
     {
         auto xml = juce::parseXML (favoritesFile());
@@ -470,7 +477,8 @@ private:
                                        t["timbre3"].toString(), t["timbre4"].toString() };
         for (int i = 0; i < numTracks; ++i)
         {
-            if (paths[i].isNotEmpty() && juce::File (paths[i]).existsAsFile())
+            const juce::File saved (paths[i].isNotEmpty() ? juce::File (paths[i]) : juce::File());
+            if (paths[i].isNotEmpty() && (saved.existsAsFile() || (sf2::isPreset (saved) && saved.getParentDirectory().existsAsFile())))
             {
                 if (juce::File (paths[i]) != parts[i].file) loadTimbre (i, juce::File (paths[i]));
             }
@@ -818,6 +826,10 @@ public:
             saves[i].setName ("salvar");
             saves[i].onClick = [this, i] { save (i); };
             add (saves[i]);
+            erases[i].setButtonText ("LIMPAR");
+            erases[i].setName ("salvar"); // mesmo desenho do SALVAR
+            erases[i].onClick = [this, i] { erase (i); };
+            add (erases[i]);
         }
 
         addAndMakeVisible (display);
@@ -948,13 +960,14 @@ public:
         {
             const int x = 960 + (i % 2) * 100, y = 72 + (i / 2) * 77;
             favs[i].setBounds (x, y, 96, 52);
-            saves[i].setBounds (x, y + 53, 96, 19);
+            saves[i].setBounds (x, y + 53, 48, 19);
+            erases[i].setBounds (x + 48, y + 53, 48, 19);
         }
         for (int i = 3; i <= 10; ++i) { shift (sliders[i]); shift (labels[i]); }
         for (int i = 0; i < 3; ++i) shift (modes[i]);
         for (int i = 0; i < 6; ++i) { shift (boxes[i]); shift (boxLabels[i]); }
         for (int i = 0; i < 11; ++i) shift (cats[i]);
-        for (int i = 0; i < 10; ++i) { shift (favs[i]); shift (saves[i]); }
+        for (int i = 0; i < 10; ++i) { shift (favs[i]); shift (saves[i]); shift (erases[i]); }
         for (juce::Component* c : std::initializer_list<juce::Component*> { &learn, &display, &list, &minus, &plus, &choose })
             shift (*c);
 
@@ -1017,18 +1030,36 @@ private:
         {
             favs[i].setButtonText (juce::String (i + 1) + (names[i].isEmpty() ? juce::String() : "\n" + names[i]));
             favs[i].setToggleState (names[i].isNotEmpty(), juce::dontSendNotification);
-            saves[i].setButtonText (confirming == i ? "CONFIRMA?" : "SALVAR");
+            saves[i].setButtonText (confirming == i ? "OK?" : "SALVAR");
+            erases[i].setButtonText (erasing == i ? "OK?" : "LIMPAR");
         }
     }
     void favorite (int i)
     {
-        confirming = -1;
+        confirming = erasing = -1;
         const auto pad = "Pad " + juce::String (i + 1);
         message (proc.loadFavorite (i) ? pad + " carregado" : pad + " vazio: monte as pistas e clique em SALVAR");
         refresh();
     }
+    void erase (int i)
+    {
+        const auto pad = "Pad " + juce::String (i + 1);
+        confirming = -1;
+        if (! proc.hasFavorite (i)) message (pad + " ja esta vazio");
+        else if (erasing != i) // segundo clique confirma
+        {
+            erasing = i;
+            message ("Clique em OK? para limpar o " + pad);
+            refresh();
+            return;
+        }
+        else message (proc.clearFavorite (i) ? pad + " limpo" : "Erro ao limpar o " + pad);
+        erasing = -1;
+        refresh();
+    }
     void save (int i)
     {
+        erasing = -1;
         const auto pad = "Pad " + juce::String (i + 1);
         if (proc.hasFavorite (i) && confirming != i) // evita apagar um pad sem querer
         {
@@ -1046,7 +1077,7 @@ private:
     {
         const int from = list.getSelectedRow();
         for (int row = from < 0 ? (delta > 0 ? 0 : shown.size() - 1) : from + delta; row >= 0 && row < shown.size(); row += delta)
-            if (! shown[row].isDirectory()) { list.selectRow (row); return; }
+            if (! isFolder (shown[row])) { list.selectRow (row); return; }
     }
     void pressPad (int i)
     {
@@ -1092,6 +1123,7 @@ private:
         {
             item (favs[i], "btn:fav" + juce::String (i), "Pad " + juce::String (i + 1));
             item (saves[i], "btn:save" + juce::String (i), "Salvar pad " + juce::String (i + 1));
+            item (erases[i], "btn:erase" + juce::String (i), "Limpar pad " + juce::String (i + 1));
         }
         for (int i = 0; i < 8; ++i) item (audioPads[i], "btn:pad" + juce::String (i), "Pad " + juce::String (i + 1));
         item (padLoop, "btn:padloop", "Loop");
@@ -1127,6 +1159,7 @@ private:
             else if (t == "btn:plus") step (1);
             else if (t == "btn:learnsplit") proc.learnSplit = true;
             else if (t.startsWith ("btn:save")) save (n);
+            else if (t.startsWith ("btn:erase")) erase (n);
             refresh();
         };
     }
@@ -1136,6 +1169,9 @@ private:
         proc.folder.createDirectory();
         all = proc.folder.findChildFiles (juce::File::findFiles, true, "*.sfz");
         const auto sfz = all;
+        banks = proc.folder.findChildFiles (juce::File::findFiles, true, "*.sf2");
+        banks.sort();
+        for (auto& b : banks) all.addArray (sf2::presets (b));
         // WAV que pertence a um SFZ não aparece sozinho na lista
         for (auto& w : proc.folder.findChildFiles (juce::File::findFiles, true, "*.wav"))
         {
@@ -1145,11 +1181,12 @@ private:
             if (! used) all.add (w);
         }
         all.sort();
-        message (all.isEmpty() ? "Nenhum WAV ou SFZ nesta pasta" : juce::String (all.size()) + " timbres encontrados");
+        message (all.isEmpty() ? "Nenhum WAV, SFZ ou SF2 nesta pasta" : juce::String (all.size()) + " timbres encontrados");
         here = proc.folder;
         filterList();
     }
     // pasta que só guarda as amostras de um SFZ não precisa aparecer
+    bool isFolder (const juce::File& f) const { return f.isDirectory() || f.hasFileExtension ("sf2"); }
     bool sampleFolder (const juce::File& d) const
     {
         bool inside = false;
@@ -1166,12 +1203,14 @@ private:
         shown.clear();
         if (current == 0) // TODOS: navega pelas pastas
         {
-            if (! here.isDirectory() || (here != proc.folder && ! here.isAChildOf (proc.folder))) here = proc.folder;
+            if (! (here.isDirectory() || banks.contains (here)) || (here != proc.folder && ! here.isAChildOf (proc.folder))) here = proc.folder;
             if (here != proc.folder) shown.add (here.getParentDirectory());
             auto dirs = here.findChildFiles (juce::File::findDirectories, false);
             dirs.sort();
             for (auto& d : dirs)
                 if (! sampleFolder (d)) shown.add (d);
+            for (auto& b : banks) // cada SF2 aparece como uma pasta
+                if (b.getParentDirectory() == here) shown.add (b);
             for (auto& f : all)
                 if (f.getParentDirectory() == here) shown.add (f);
         }
@@ -1194,7 +1233,7 @@ private:
         g.setFont (juce::FontOptions (15.0f, juce::Font::bold));
         if (row >= shown.size()) return;
         const auto f = shown[row];
-        if (f.isDirectory())
+        if (isFolder (f))
         {
             const bool up = current == 0 && here.isAChildOf (f);
             g.drawText (up ? "< VOLTAR" : "> " + f.getFileName(), 8, 0, w - 16, h, juce::Justification::centredLeft);
@@ -1207,7 +1246,7 @@ private:
     {
         if (row >= 0 && row < shown.size())
         {
-            if (shown[row].isDirectory()) // entra na pasta depois que o clique terminar
+            if (isFolder (shown[row])) // entra na pasta depois que o clique terminar
             {
                 juce::Component::SafePointer<Editor> safe (this);
                 const auto target = shown[row];
@@ -1235,8 +1274,8 @@ private:
     juce::TextButton audioPads[8], padLoop { "LOOP" }, padStop { "PARAR" }, padChange { "TROCAR" };
     std::unique_ptr<APVTS::ButtonAttachment> loopAttach;
     std::unique_ptr<APVTS::SliderAttachment> levelAttach;
-    juce::TextButton cats[11], partButtons[4], onButtons[4], clearButtons[4], modes[3], favs[10], saves[10];
-    int confirming = -1;
+    juce::TextButton cats[11], partButtons[4], onButtons[4], clearButtons[4], modes[3], favs[10], saves[10], erases[10];
+    int confirming = -1, erasing = -1;
     std::unique_ptr<APVTS::ButtonAttachment> onAttach[4];
     juce::ComboBox boxes[6];
     juce::ListBox list;
@@ -1246,7 +1285,7 @@ private:
     std::unique_ptr<APVTS::ComboBoxAttachment> boxAttach[6];
     juce::MidiKeyboardComponent keys;
     std::unique_ptr<juce::FileChooser> chooser;
-    juce::Array<juce::File> all, shown;
+    juce::Array<juce::File> all, shown, banks;
     juce::File here; // pasta aberta no visor
     int current = 0, editing = 0;
 };
