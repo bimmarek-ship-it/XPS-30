@@ -17,6 +17,17 @@ juce_add_plugin(XS30 PRODUCT_NAME "XS-30 Sampler" COMPANY_NAME "MeuEstudio"
   FORMATS VST3 Standalone VST3_CATEGORIES Instrument Sampler)
 
 target_sources(XS30 PRIVATE Source/Plugin.cpp)
+
+# ASIO (ASIO4ALL e placas de audio) no standalone para Windows
+if(WIN32 AND DEFINED ASIOSDK_DIR)
+  get_filename_component(ASIO_ABS "${ASIOSDK_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(NOT EXISTS "${ASIO_ABS}/common/iasiodrv.h")
+    message(FATAL_ERROR "SDK ASIO nao encontrado em ${ASIO_ABS}")
+  endif()
+  target_include_directories(XS30 PRIVATE "${ASIO_ABS}/common")
+  target_compile_definitions(XS30 PUBLIC JUCE_ASIO=1)
+  message(STATUS "ASIO ativado")
+endif()
 target_compile_definitions(XS30 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_USE_MP3AUDIOFORMAT=1)
 target_link_libraries(XS30 PRIVATE juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags)

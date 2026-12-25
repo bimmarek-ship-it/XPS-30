@@ -4,7 +4,9 @@ platform: x64
 configuration: Release
 
 build_script:
-  - cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+  - git clone -q https://github.com/audiosdk/asio.git asiosdk
+  - git -C asiosdk checkout -q 496a0765b8bb9c26f764f22f9a9712a937177db2
+  - cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DASIOSDK_DIR=asiosdk
   - cmake --build build --config Release --parallel
 
 after_build:
