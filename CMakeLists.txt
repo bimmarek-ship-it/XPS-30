@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(XS30Sampler VERSION 0.1.0 LANGUAGES C CXX)
+project(XS30Sampler VERSION 0.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -17,7 +17,7 @@ juce_add_plugin(XS30 PRODUCT_NAME "XS-30 Sampler" COMPANY_NAME "MeuEstudio"
   FORMATS VST3 Standalone VST3_CATEGORIES Instrument Sampler)
 
 target_sources(XS30 PRIVATE Source/Plugin.cpp)
-target_compile_definitions(XS30 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_compile_definitions(XS30 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_USE_MP3AUDIOFORMAT=1)
 target_link_libraries(XS30 PRIVATE juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags)
 
