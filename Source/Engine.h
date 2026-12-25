@@ -158,7 +158,7 @@ private:
     }
 };
 
-struct VoiceParams { juce::ADSR::Parameters adsr { 0.005f, 0.1f, 1.0f, 0.3f }; int copies = 1; float detune = 0.0f; };
+struct VoiceParams { juce::ADSR::Parameters adsr { 0.005f, 0.1f, 1.0f, 0.3f }; int copies = 1; float detune = 0.0f; float mod = 0.0f; };
 
 struct AnySound : juce::SynthesiserSound
 {
@@ -175,6 +175,7 @@ public:
     void startNote (int note, float vel, juce::SynthesiserSound*, int wheel) override
     {
         count = 0;
+        lfo = 0.0;
         if (instrument == nullptr) return;
         const int v = juce::jlimit (1, 127, juce::roundToInt (vel * 127.0f));
         const int copies = juce::jlimit (1, 5, params.copies); // Super Layer
@@ -216,6 +217,12 @@ public:
         {
             const float env = adsr.getNextSample() * level;
             float l = 0, rr = 0;
+            double vibrato = 1.0;
+            if (params.mod > 0.0f) // modulation: ate cerca de meio semitom a 5,5 Hz
+            {
+                lfo += juce::MathConstants<double>::twoPi * 5.5 / getSampleRate();
+                vibrato += params.mod * 0.029 * std::sin (lfo);
+            }
             bool alive = false;
             for (int k = 0; k < count; ++k)
             {
@@ -229,7 +236,7 @@ public:
                 auto read = [&] (int ch) { auto* d = r.data->getReadPointer (ch); return d[i] + a * (d[i + 1] - d[i]); };
                 l  += read (0) * y.gain * juce::jmin (1.0f, 1.0f - r.pan);
                 rr += read (1) * y.gain * juce::jmin (1.0f, 1.0f + r.pan);
-                y.pos += y.step * bend;
+                y.pos += y.step * bend * vibrato;
             }
             out.addSample (0, s, l * env);
             if (out.getNumChannels() > 1) out.addSample (1, s, rr * env);
@@ -243,6 +250,6 @@ private:
     Layer layers[20] {};
     int count = 0;
     float level = 1.0f;
-    double bend = 1.0;
+    double bend = 1.0, lfo = 0.0;
     juce::ADSR adsr;
 };
