@@ -227,6 +227,63 @@ public:
     std::function<void (const juce::String&)> uiAction; // ações que dependem da tela
     void flushAssigns() { handleUpdateNowIfNeeded(); }
 
+    // ----- cena: toda a configuração em um arquivo .xs30 -----
+    bool saveScene (const juce::File& f)
+    {
+        juce::XmlElement scene ("CenaXS30");
+        if (auto current = snapshot().createXml())
+            scene.createNewChildElement ("Estado")->addChildElement (current.release());
+        if (auto favs = juce::parseXML (favoritesFile()))
+            scene.addChildElement (favs.release()); // os 10 pads de timbres
+        auto* list = scene.createNewChildElement ("Assign");
+        {
+            const juce::ScopedLock sl (lock);
+            for (auto& a : assigns)
+            {
+                auto* e = list->createNewChildElement ("A");
+                e->setAttribute ("code", a.first);
+                e->setAttribute ("target", a.second);
+            }
+        }
+        return scene.writeTo (f);
+    }
+    // devolve -1 se não for uma cena; senão, quantos arquivos da cena não foram achados
+    int loadScene (const juce::File& f)
+    {
+        auto scene = juce::parseXML (f);
+        if (scene == nullptr || ! scene->hasTagName ("CenaXS30")) return -1;
+        auto* holder = scene->getChildByName ("Estado");
+        if (holder == nullptr || holder->getFirstChildElement() == nullptr) return -1;
+        const auto tree = juce::ValueTree::fromXml (*holder->getFirstChildElement());
+
+        int missing = 0;
+        for (auto* key : { "timbre", "timbre2", "timbre3", "timbre4",
+                           "pad0", "pad1", "pad2", "pad3", "pad4", "pad5", "pad6", "pad7" })
+        {
+            const auto path = tree[key].toString();
+            if (path.isEmpty()) continue;
+            const juce::File file (path);
+            if (! (file.existsAsFile() || (sf2::isPreset (file) && file.getParentDirectory().existsAsFile()))) ++missing;
+        }
+        stopPads();
+        restore (tree.createCopy(), true);
+
+        if (auto* favs = scene->getChildByName ("Favoritos")) favs->writeTo (favoritesFile());
+        else favoritesFile().deleteFile();
+        if (auto* list = scene->getChildByName ("Assign"))
+        {
+            {
+                const juce::ScopedLock sl (lock);
+                assigns.clear();
+                learning.clear();
+                for (auto* e : list->getChildIterator())
+                    assigns[e->getIntAttribute ("code")] = e->getStringAttribute ("target");
+            }
+            saveAssigns();
+        }
+        return missing;
+    }
+
     // ----- favoritos -----
     juce::File favoritesFile() const
     { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("XS30Favoritos.xml"); }
@@ -861,6 +918,10 @@ public:
         addAndMakeVisible (mod);
         modAttach = std::make_unique<APVTS::SliderAttachment> (proc.state, "modulation", mod);
 
+        add (saveSceneButton); add (loadSceneButton);
+        saveSceneButton.onClick = [this] { chooseScene (true); };
+        loadSceneButton.onClick = [this] { chooseScene (false); };
+
         keys.setOctaveForMiddleC (4);
         keys.setAvailableRange (36, 96); // 61 teclas
         keys.setScrollButtonsVisible (false);
@@ -981,6 +1042,8 @@ public:
         keys.setBounds (124, 552, 1174, 108);
         assignButton.setBounds (14, 8, 130, 32);
         clearButton.setBounds (150, 8, 130, 32);
+        saveSceneButton.setBounds (330, 8, 140, 32);
+        loadSceneButton.setBounds (476, 8, 140, 32);
         layer.setBounds (getLocalBounds());
         keys.setKeyWidth (1174 / 36.0f); // 36 teclas brancas
     }
@@ -1163,6 +1226,35 @@ private:
             refresh();
         };
     }
+    void chooseScene (bool saving)
+    {
+        const auto start = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+        chooser = std::make_unique<juce::FileChooser> (saving ? "Salvar cena" : "Abrir cena",
+            saving ? start.getChildFile ("Minha cena.xs30") : start, "*.xs30");
+        juce::Component::SafePointer<Editor> safe (this);
+        const int flags = juce::FileBrowserComponent::canSelectFiles
+            | (saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
+                      : juce::FileBrowserComponent::openMode);
+        chooser->launchAsync (flags, [safe, saving] (const juce::FileChooser& c)
+        {
+            auto f = c.getResult();
+            if (safe == nullptr || f == juce::File()) return;
+            if (saving)
+            {
+                f = f.withFileExtension ("xs30");
+                safe->message (safe->proc.saveScene (f) ? "Cena salva: " + f.getFileNameWithoutExtension()
+                                                        : "Erro ao salvar a cena");
+                return;
+            }
+            const int missing = safe->proc.loadScene (f);
+            if (missing < 0) { safe->message ("Este arquivo nao e uma cena do XS-30"); return; }
+            safe->confirming = safe->erasing = -1;
+            safe->scan();
+            safe->refresh();
+            safe->message ("Cena: " + f.getFileNameWithoutExtension()
+                           + (missing > 0 ? "  (" + juce::String (missing) + " arquivo(s) nao encontrado(s))" : juce::String()));
+        });
+    }
     void message (const juce::String& m) { display.setText (m, juce::dontSendNotification); }
     void scan()
     {
@@ -1268,6 +1360,7 @@ private:
     XS30& proc;
     juce::TextButton choose { "PASTA..." }, learn { "DEFINIR PONTO DO SPLIT" }, minus { "-" }, plus { "+" };
     juce::Slider pitch, padLevel, mod;
+    juce::TextButton saveSceneButton { "SALVAR CENA" }, loadSceneButton { "ABRIR CENA" };
     juce::TextButton assignButton { "ASSIGN" }, clearButton { "LIMPAR ASSIGNS" };
     AssignLayer layer { proc };
     std::unique_ptr<APVTS::SliderAttachment> modAttach;
